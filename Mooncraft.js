@@ -133,7 +133,10 @@ var Mooncraft = (function () {
 		}
 		
 		// Draw sky.
+		// beginPath() is required: the current path is not part of save()/restore(), so without it
+		// a rect is appended to the same path every frame and clip() gets slower and slower.
 		destContext.save ();
+		destContext.beginPath ();
 		destContext.rect (0, 24, _destinationWidth, _destinationHeight);
 		destContext.clip ();
 		destContext.translate (0, 24 - _rollVerticalPadding);
@@ -149,8 +152,6 @@ var Mooncraft = (function () {
 			height = skyCanvas.height - sourceY;
 		}
 		destContext.drawImage (skyCanvas, sourceX, sourceY, width, height, -_rollHorizontalPadding, -_rollVerticalPadding, width, height);
-		destContext.rect (0, 0, destContext.width, destContext.height);
-		destContext.clip ();
 		destContext.restore ();
 		
 		// Draw terrain.

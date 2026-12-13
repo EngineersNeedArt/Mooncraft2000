@@ -25,6 +25,15 @@ var VoxelProvider = (function () {
 			this.voxel1Data = null;
 			this.voxel4Data = null;
 			this.voxel16Data = null;
+			this.noInterpolation = null;	// Uint8Array, one byte per voxel, non-zero = draw as a block even when interpolating.
+		}
+		
+		/// Flags a voxel (local coordinates) to never be blended with its neighbors. Bases use this to stay crisp.
+		markNoInterpolation (localX, localY) {
+			if (this.noInterpolation === null) {
+				this.noInterpolation = new Uint8Array (this.width * this.height);
+			}
+			this.noInterpolation[(localY * this.width) + localX] = 1;
 		}
 	}
 	
@@ -60,8 +69,37 @@ var VoxelProvider = (function () {
 	var _dynamicColor1Phase = 0;
 	
 	var _tileLoadCallback = null;
-	
+
 	var _abCompare = true;
+
+	// Packing RGBA into one 32-bit pixel value. Writing the bytes through a Uint8ClampedArray rounds exactly the way
+	// ImageData does, and reading them back through a Uint32Array view gives the right word for the platform's byte order.
+	var _packBytes = new Uint8ClampedArray (4);
+	var _packWord = new Uint32Array (_packBytes.buffer);
+
+	// Packed pixel colors for every possible gray byte of an "eW8" tile, with the dynamic (flashing) colors filled in.
+	// Rebuilt each frame by bogusUpdateDynamicColors (). palette1 is for full-resolution voxels, palette4 for the 4x4 mipmap
+	// (the two treat the reserved bytes 0xFD..0xFF slightly differently, mirroring voxelForPosition and voxel4By4ForPosition).
+	var _palette1 = new Uint32Array (256);
+	var _palette4 = new Uint32Array (256);
+
+	// One reusable result for sampleVoxel (), so callers that sample every frame don't create an array per call.
+	var _sample = { elevation: 0, red: 0, green: 0, blue: 0, dynamic: false };
+
+	// Everything the renderer needs to read voxels directly, handed out once per frame by renderInfo ().
+	var _renderInfo = {
+		bytesPerVoxel: 2,
+		tilePowerOf2: 1,
+		tileBitmask: 1,
+		tileDimension: 2,
+		verticalScalar: 160,
+		palette1: _palette1,
+		palette4: _palette4,
+		rgbMask: 0, 			// Packed-pixel mask that keeps RGB and clears alpha.
+		alphaUnit: 0, 			// Packed pixel for alpha == 1, so (alpha * alphaUnit) puts alpha in its byte.
+		placeholderColor: 0, 	// Color for voxels whose tile is not loaded yet...
+		placeholderGridColor: 0	// ...and for the 16-voxel grid lines drawn on them.
+	};
 	
 	// ---------------------------------------------------------------------------------------- Private Functions
 	
@@ -244,6 +282,58 @@ var VoxelProvider = (function () {
 		_dynamicColor1[2] = _dynamicColor1Min[2] + (progress * (_dynamicColor1Max[2] - _dynamicColor1Min[2]));
 	}
 	
+	function _packColor (red, green, blue, alpha) {
+		_packBytes[0] = red;
+		_packBytes[1] = green;
+		_packBytes[2] = blue;
+		_packBytes[3] = alpha;
+		return _packWord[0];
+	}
+
+	function _initPalettes () {
+		var i;
+		for (i = 0; i < 256; i++) {
+			_palette1[i] = _packColor (i, i, i, 0xFF);
+			_palette4[i] = _palette1[i];
+		}
+		_renderInfo.rgbMask = _packColor (0xFF, 0xFF, 0xFF, 0);
+		_renderInfo.alphaUnit = _packColor (0, 0, 0, 1);
+		_renderInfo.placeholderColor = _packColor (0, 0, 0, 0xFF);
+		_renderInfo.placeholderGridColor = _packColor (0, 1, 0, 0xFF);
+	}
+
+	function _updateDynamicPaletteEntries () {
+		var dynamic0 = _packColor (_dynamicColor0[0], _dynamicColor0[1], _dynamicColor0[2], 0xFF);
+		var dynamic1 = _packColor (_dynamicColor1[0], _dynamicColor1[1], _dynamicColor1[2], 0xFF);
+		_palette1[0xFD] = dynamic1;
+		_palette1[0xFE] = dynamic1;
+		_palette1[0xFF] = dynamic0;
+		_palette4[0xFF] = dynamic0;
+	}
+
+	/// Returns the column wrapped (if the tile set wraps horizontally), as voxelForPosition always has.
+	function _wrappedColumn (column) {
+		if (_wrapHorizontally) {
+			if (column >= _columnCount) {
+				column = column % _columnCount;
+			} else if (column < 0) {
+				column = _columnCount + (column % _columnCount);
+			}
+		}
+		return column;
+	}
+
+	function _wrappedRow (row) {
+		if (_wrapVertically) {
+			if (row >= _rowCount) {
+				row = row % _rowCount;
+			} else if (row < 0) {
+				row = _rowCount + (row % _rowCount);
+			}
+		}
+		return row;
+	}
+
 	function _weighValuesByFactor (c1, c2, factor) {
 		// Factor in the range of (0...255).
 		return ((c1 * factor) + (c2 * (0xFF - factor)) >>> 8);
@@ -264,14 +354,63 @@ var VoxelProvider = (function () {
 	function init (manifestPath) {
 		_basePath = manifestPath.substring (0, manifestPath.lastIndexOf('/') + 1);
 		_loadManifest (manifestPath);
-		
+
+		_initPalettes ();
 		_updateDynamicColor0 ();
 		_updatedynamicColor1 ();
+		_updateDynamicPaletteEntries ();
 	}
-	
+
 	function bogusUpdateDynamicColors () {
 		_updateDynamicColor0 ();
 		_updatedynamicColor1 ();
+		_updateDynamicPaletteEntries ();
+	}
+
+	/// Returns the same object every call (do not hold on to it across frames expecting it to be unchanged).
+	function renderInfo () {
+		_renderInfo.bytesPerVoxel = _bytesPerVoxel;
+		_renderInfo.tilePowerOf2 = _tilePowerOf2;
+		_renderInfo.tileBitmask = _tileBitmask;
+		_renderInfo.tileDimension = _tileDimension;
+		_renderInfo.verticalScalar = _verticalScalar;
+		return _renderInfo;
+	}
+
+	/// Raw voxel bytes for the tile at (unwrapped) column and row, at mipmap level 1 (full resolution) or 4 (4 x 4 averaged).
+	/// Returns null if out of range or not loaded yet (and starts loading it).
+	function tileDataForColumnRow (column, row, level) {
+		var tile = tileForRowColumn (_wrappedRow (row), _wrappedColumn (column));
+		if (tile === null) {
+			return null;
+		}
+		return (level === 4) ? tile.voxel4Data : tile.voxel1Data;
+	}
+
+	/// The don't-interpolate flags (one byte per voxel, or null if the tile has none) for the tile at (unwrapped) column and row.
+	function noInterpolationForColumnRow (column, row) {
+		var tile = tileForRowColumn (_wrappedRow (row), _wrappedColumn (column));
+		return (tile === null) ? null : tile.noInterpolation;
+	}
+	
+	/// True if the voxel at (x, y) is flagged to be drawn as a block even when interpolating (see setColorForLocation).
+	function noInterpolationForPosition (x, y) {
+		var mask = noInterpolationForColumnRow (x >> _tilePowerOf2, y >> _tilePowerOf2);
+		return (mask !== null) && (mask[((y & _tileBitmask) * _tileDimension) + (x & _tileBitmask)] !== 0);
+	}
+	
+	/// Packed pixel color for an "eRGB8" voxel (the "eW8" format uses palette1/palette4 from renderInfo () instead).
+	/// Applies the dynamic colors the same way voxelForPosition (fullResolution) or voxel4By4ForPosition does.
+	function packedColorForVoxelData (data, offset, fullResolution) {
+		var red = data[offset + _color0Offset];
+		var green = data[offset + _color1Offset];
+		var blue = data[offset + _color2Offset];
+		if (red == 0xFF) {
+			return _packColor (_dynamicColor0[0], _dynamicColor0[1], _dynamicColor0[2], 0xFF);
+		} else if ((green == 0xFF) && ((!fullResolution) || (red < 0xFD))) {
+			return _packColor (_dynamicColor1[0], _dynamicColor1[1], _dynamicColor1[2], 0xFF);
+		}
+		return _packColor (red, green, blue, 0xFF);
 	}
 	
 	function ppd () {
@@ -330,6 +469,8 @@ var VoxelProvider = (function () {
 		}
 	}
 	
+	/// Voxels painted with setColorForLocation or setElevationForLocation (bases) are also flagged never to be
+	/// interpolated, so they stay crisp when interpolation is on.
 	function setColorForLocation (x, y, color) {
 		// Determine column and row indicees.
 		var column = x >> _tilePowerOf2;
@@ -355,6 +496,7 @@ var VoxelProvider = (function () {
 			var localY = y & _tileBitmask;
 			var offset = ((localY * _tileDimension) + localX) * _bytesPerVoxel;
 			var voxelmap = tile.voxel1Data;
+			tile.markNoInterpolation (localX, localY);
 			
 			var alpha = color[3];
 			if (alpha === 0xFF) {
@@ -394,6 +536,7 @@ var VoxelProvider = (function () {
 			var localY = y & _tileBitmask;
 			var offset = ((localY * _tileDimension) + localX) * _bytesPerVoxel;
 			var voxelmap = tile.voxel1Data;
+			tile.markNoInterpolation (localX, localY);
 			
 			var alpha = elevation[1];
 			if (alpha === 0xFF) {
@@ -404,30 +547,23 @@ var VoxelProvider = (function () {
 		}
 	}
 	
-	function voxelForPosition (x, y) {
+	/// Like voxelForPosition but without creating an array: fills in and returns one shared object
+	/// ({elevation, red, green, blue, dynamic}), which the next call overwrites. Copy out what you need.
+	function sampleVoxel (x, y) {
 		// Determine column and row indicees.
-		var column = x >> _tilePowerOf2;
-		if (_wrapHorizontally) {
-			if (column >= _columnCount) {
-				column = column % _columnCount;
-			} else if (column < 0) {
-				column = _columnCount + (column % _columnCount);
-			}				
-		}
-		var row = y >> _tilePowerOf2;
-		if (_wrapVertically) {
-			if (row >= _rowCount) {
-				row = row % _rowCount;
-			} else if (row < 0) {
-				row = _rowCount + (row % _rowCount);
-			}
-		}
-		
+		var column = _wrappedColumn (x >> _tilePowerOf2);
+		var row = _wrappedRow (y >> _tilePowerOf2);
+
 		var localX = x & _tileBitmask;
 		var localY = y & _tileBitmask;
 		var tile = tileForRowColumn (row, column);
 		if (tile === null) {
-			return [0x00, 0x00, (localX % 16 === 0) || (localY % 16 === 0), 0x00, false];
+			_sample.elevation = 0x00;
+			_sample.red = 0x00;
+			_sample.green = ((localX % 16 === 0) || (localY % 16 === 0)) ? 1 : 0;
+			_sample.blue = 0x00;
+			_sample.dynamic = false;
+			return _sample;
 		}
 		var offset = ((localY * _tileDimension) + localX) * _bytesPerVoxel;
 		var voxelmap = tile.voxel1Data;
@@ -460,10 +596,22 @@ var VoxelProvider = (function () {
 			blue = _dynamicColor1[2];
 			dynamic = true;
 		}
-		
-		return [elevation, red, green, blue, dynamic];
+
+		_sample.elevation = elevation;
+		_sample.red = red;
+		_sample.green = green;
+		_sample.blue = blue;
+		_sample.dynamic = dynamic;
+		return _sample;
 	}
-	
+
+	/// Returns a new array: [elevation, red, green, blue, dynamic]. Fine for occasional lookups;
+	/// anything sampling many voxels a frame should use sampleVoxel () instead.
+	function voxelForPosition (x, y) {
+		var sample = sampleVoxel (x, y);
+		return [sample.elevation, sample.red, sample.green, sample.blue, sample.dynamic];
+	}
+
 	function voxel4By4ForPosition (x, y) {
 		// Determine column and row indicees.
 		var column = x >> _tilePowerOf2;
@@ -613,8 +761,7 @@ var VoxelProvider = (function () {
 		var i;
 		
 		for (i = 0; i < count; i++) {
-			var voxel = voxelForPosition (x, y);
-			heightArray.push (voxel[0]);
+			heightArray.push (sampleVoxel (x, y).elevation);
 			x += stepX;
 			y += stepY;
 		}
@@ -631,19 +778,19 @@ var VoxelProvider = (function () {
 		var i;
 		
 		for (i = 0; i < count; i++) {
-			var voxel = voxelForPosition (x, y);
-			if (voxel[1] == 0xFF) {
+			var voxel = sampleVoxel (x, y);
+			if (voxel.red == 0xFF) {
 				colorArray.push (_dynamicColor0[0]);
 				colorArray.push (_dynamicColor0[1]);
 				colorArray.push (_dynamicColor0[2]);
-			} else if (voxel[2] == 0xFF) {
+			} else if (voxel.green == 0xFF) {
 				colorArray.push (_dynamicColor1[0]);
 				colorArray.push (_dynamicColor1[1]);
 				colorArray.push (_dynamicColor1[2]);
 			} else {
-				colorArray.push (voxel[1]);
-				colorArray.push (voxel[2]);
-				colorArray.push (voxel[3]);
+				colorArray.push (voxel.red);
+				colorArray.push (voxel.green);
+				colorArray.push (voxel.blue);
 			}
 			colorArray.push (0xFF);		// Alpha.
 			x += stepX;
@@ -717,6 +864,12 @@ var VoxelProvider = (function () {
 		tileForRowColumn: tileForRowColumn, 
 		setColorForLocation: setColorForLocation, 
 		setElevationForLocation: setElevationForLocation, 
+		renderInfo: renderInfo, 
+		tileDataForColumnRow: tileDataForColumnRow, 
+		noInterpolationForColumnRow: noInterpolationForColumnRow, 
+		noInterpolationForPosition: noInterpolationForPosition, 
+		packedColorForVoxelData: packedColorForVoxelData, 
+		sampleVoxel: sampleVoxel, 
 		voxelForPosition: voxelForPosition, 
 		voxel4By4ForPosition: voxel4By4ForPosition, 
 		voxel16By16ForPosition: voxel16By16ForPosition, 
