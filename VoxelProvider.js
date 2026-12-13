@@ -26,14 +26,20 @@ var VoxelProvider = (function () {
 			this.voxel4Data = null;
 			this.voxel16Data = null;
 			this.noInterpolation = null;	// Uint8Array, one byte per voxel, non-zero = draw as a block even when interpolating.
+			this.noInterpolation4 = null;	// The same for the 4 x 4 mipmap (a cell is flagged if any voxel in it is)...
+			this.noInterpolation16 = null;	// ...and for the 16 x 16 mipmap.
 		}
 		
 		/// Flags a voxel (local coordinates) to never be blended with its neighbors. Bases use this to stay crisp.
 		markNoInterpolation (localX, localY) {
 			if (this.noInterpolation === null) {
 				this.noInterpolation = new Uint8Array (this.width * this.height);
+				this.noInterpolation4 = new Uint8Array ((this.width >> 2) * (this.height >> 2));
+				this.noInterpolation16 = new Uint8Array ((this.width >> 4) * (this.height >> 4));
 			}
 			this.noInterpolation[(localY * this.width) + localX] = 1;
+			this.noInterpolation4[((localY >> 2) * (this.width >> 2)) + (localX >> 2)] = 1;
+			this.noInterpolation16[((localY >> 4) * (this.width >> 4)) + (localX >> 4)] = 1;
 		}
 	}
 	
@@ -240,6 +246,39 @@ var VoxelProvider = (function () {
 		return mipmapData;
 	}
 	
+	/// Averages a 4 x 4 block of 'source' (dimension 'sourceDimension') into one cell of 'destination' (dimension
+	/// sourceDimension / 4), the same way _mipmapVoxel4Data and _mipmapVoxel16Data do for a whole tile.
+	function _mipmapCell (source, sourceDimension, destination, cellX, cellY) {
+		var elevation = 0;
+		var color0 = 0;
+		var color1 = 0;
+		var color2 = 0;
+		var i, j;
+		for (j = 0; j < 4; j++) {
+			for (i = 0; i < 4; i++) {
+				var offset = ((((cellY * 4) + j) * sourceDimension) + (cellX * 4) + i) * _bytesPerVoxel;
+				elevation += source[offset];
+				color0 += source[offset + _color0Offset];
+				color1 += source[offset + _color1Offset];
+				color2 += source[offset + _color2Offset];
+			}
+		}
+		var index = ((cellY * (sourceDimension >> 2)) + cellX) * _bytesPerVoxel;
+		destination[index] = Math.floor (elevation / 16);
+		destination[index + 1] = Math.floor (color0 / 16);
+		if (_bytesPerVoxel == 4) {
+			destination[index + 2] = Math.floor (color1 / 16);
+			destination[index + 3] = Math.floor (color2 / 16);
+		}
+	}
+	
+	/// After a voxel changes (a base being painted), bring the 4 x 4 and 16 x 16 mipmap cells above it up to date,
+	/// so bases still show when the renderer reads the coarser levels.
+	function _updateMipmapsForVoxel (tile, localX, localY) {
+		_mipmapCell (tile.voxel1Data, _tileDimension, tile.voxel4Data, localX >> 2, localY >> 2);
+		_mipmapCell (tile.voxel4Data, _tileDimension >> 2, tile.voxel16Data, localX >> 4, localY >> 4);
+	}
+	
 	function _loadMapTile (row, column) {
 		var index = (row * _columnCount) + column;
 		_tiles[index].state = tile_state.loading_tile;
@@ -377,20 +416,25 @@ var VoxelProvider = (function () {
 		return _renderInfo;
 	}
 
-	/// Raw voxel bytes for the tile at (unwrapped) column and row, at mipmap level 1 (full resolution) or 4 (4 x 4 averaged).
+	/// Raw voxel bytes for the tile at (unwrapped) column and row, at mipmap level 1 (full resolution), 4 (4 x 4 averaged)
+	/// or 16 (16 x 16 averaged).
 	/// Returns null if out of range or not loaded yet (and starts loading it).
 	function tileDataForColumnRow (column, row, level) {
 		var tile = tileForRowColumn (_wrappedRow (row), _wrappedColumn (column));
 		if (tile === null) {
 			return null;
 		}
-		return (level === 4) ? tile.voxel4Data : tile.voxel1Data;
+		return (level === 1) ? tile.voxel1Data : ((level === 4) ? tile.voxel4Data : tile.voxel16Data);
 	}
 
-	/// The don't-interpolate flags (one byte per voxel, or null if the tile has none) for the tile at (unwrapped) column and row.
-	function noInterpolationForColumnRow (column, row) {
+	/// The don't-interpolate flags (one byte per voxel or mipmap cell, or null if the tile has none) for the tile at
+	/// (unwrapped) column and row, at mipmap level 1, 4 or 16 (default 1).
+	function noInterpolationForColumnRow (column, row, level) {
 		var tile = tileForRowColumn (_wrappedRow (row), _wrappedColumn (column));
-		return (tile === null) ? null : tile.noInterpolation;
+		if (tile === null) {
+			return null;
+		}
+		return (level === 4) ? tile.noInterpolation4 : ((level === 16) ? tile.noInterpolation16 : tile.noInterpolation);
 	}
 	
 	/// True if the voxel at (x, y) is flagged to be drawn as a block even when interpolating (see setColorForLocation).
@@ -508,6 +552,7 @@ var VoxelProvider = (function () {
 				voxelmap[offset + _color2Offset] = _weighValuesByFactor (color[2], voxelmap[offset + _color2Offset], alpha);
 				voxelmap[offset + _color1Offset] = _weighValuesByFactor (color[1], voxelmap[offset + _color1Offset], alpha);
 			}
+			_updateMipmapsForVoxel (tile, localX, localY);
 		}
 	}
 	
@@ -544,6 +589,7 @@ var VoxelProvider = (function () {
 			} else {
 				voxelmap[offset] = _weighValuesByFactor (elevation[0], voxelmap[offset], alpha);
 			}
+			_updateMipmapsForVoxel (tile, localX, localY);
 		}
 	}
 	

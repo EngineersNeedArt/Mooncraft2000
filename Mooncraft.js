@@ -204,6 +204,11 @@ var Mooncraft = (function () {
 		} else {
 			settings += "l";
 		}
+		if (VoxelCanvas.getABCompare ()) {
+			settings += "C";		// Continuous-step renderer.
+		} else {
+			settings += "B";		// Original three-band renderer.
+		}
 		context.fillText (settings + " " + fps, 126, 386);
 	}
 	

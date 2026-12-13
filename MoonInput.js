@@ -54,7 +54,7 @@ var MoonInput = (function () {
 				Mooncraft.toggleLongRange ();
 			} else if (e.code == "Digit0") {
 				VoxelCanvas.toggleABCompare ();					// For testing: dev can toggle (A vs. B) code-paths in real time.
-				var abCompare = VoxelCanvas.getABCompare ();	// Currently there is no A-B code paths to compare/toggle.
+				var abCompare = VoxelCanvas.getABCompare ();	// A: continuous-step renderer, B: original three-band renderer.
 				VoxelProvider.setABCompare (abCompare);
 			}
 		});
