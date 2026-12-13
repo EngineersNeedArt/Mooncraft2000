@@ -209,7 +209,7 @@ var Mooncraft = (function () {
 		} else {
 			settings += "B";		// Original three-band renderer.
 		}
-		context.fillText (settings + " " + fps, 126, 386);
+		context.fillText (settings + " " + Math.round (fps), 126, 386);
 	}
 	
 	function _okayRescueNearestBaseHandler () {
@@ -251,7 +251,7 @@ var Mooncraft = (function () {
 						// There's an off-chance that the tile for the nearest base has not loaded and therefore we do not know the elevation 
 						// (therefore the z-position) of the player to be sent there. Fall back to returning them to the previous base.
 						var basePlusDistance = MoonFlyingState.nearestBaseAndDistance ();
-						var voxel = VoxelProvider.voxelForPosition (basePlusDistance[0]._xPos, basePlusDistance[0]._yPos);
+						var voxel = VoxelProvider.voxelForPosition (basePlusDistance[0].loc_x, basePlusDistance[0].loc_y);
 						var tileLoadedForNearestBase = voxel[0] !== 0;
 						if (MoonFlyingState.fuelLevel () === 0) {
 							if (tileLoadedForNearestBase) {
@@ -313,9 +313,10 @@ var Mooncraft = (function () {
 		destContext.scale (scaleFactor, scaleFactor);
 		_renderCockpit (destContext);
 		
-		// Display FPS.
-		if (_displayFPS) {	// BOGUS, CLEAN THIS UP AND PUT IN SEPARATE FUNCTION
-			var frameTime = FPS.endFrame ();
+		// End the frame every loop, displayed or not: FPS drives the physics, and it is only correct if every
+		// frame is counted.
+		var frameTime = FPS.endFrame ();
+		if (_displayFPS) {
 			_drawFPS (destContext, frameTime, fps);
 		}
 		
@@ -473,7 +474,7 @@ var Mooncraft = (function () {
 	function start () {
 		_gameState = game_state.debriefing;
 		var base = MoonFlyingState.baseLandedOn ();
-		MoonDebriefState.beginDebriefState (FPS.startFrame (), true, base);
+		MoonDebriefState.beginDebriefState (window.performance.now (), true, base);
 	}
 	
 	function primaryAction (isOn) {

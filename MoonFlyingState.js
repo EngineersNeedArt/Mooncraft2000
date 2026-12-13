@@ -38,6 +38,7 @@ var MoonFlyingState = (function () {
 	const kGravity = 1.5
 	const kCraftGroundOffset = 300
 	const kVerticalCeiling = 38000
+	const kLandingRadius = 4		// How close (in voxels) to a base's center crosshair counts as landing on it.
 	const _shipMass = 1
 	
 	var _state = player_state.landed;
@@ -461,7 +462,7 @@ var MoonFlyingState = (function () {
 		var basePlusDistance = nearestBaseAndDistance ();
 		LocalStorage.setValueForKey (basePlusDistance[0].loc_x, "MOONCRAFT0_LASTXPOS");
 		LocalStorage.setValueForKey (basePlusDistance[0].loc_y, "MOONCRAFT0_LASTYPOS");
-		var voxel = VoxelProvider.voxelForPosition (basePlusDistance[0]._xPos, basePlusDistance[0]._yPos);
+		var voxel = VoxelProvider.voxelForPosition (basePlusDistance[0].loc_x, basePlusDistance[0].loc_y);
 		if (voxel[0] === 0) {
 			console.log ("MoonFlyingState.sendToNearestBase(); error, tile not yet loaded.")
 		} else {
@@ -552,10 +553,16 @@ var MoonFlyingState = (function () {
 		return [closestBase, distance];
 	}
 	
+	/// The player has landed on a base if they are within kLandingRadius of the crosshair at the center of its pad.
+	/// The crosshair is the voxel (loc_x, loc_y), which spans loc_x to loc_x + 1, so distance is measured from the
+	/// middle of that voxel.
+	
 	function baseLandedOn () {
-		var basePlusDistance = nearestBaseAndDistance ();
-		if (basePlusDistance[1] < 2) {
-			return basePlusDistance[0];
+		var base = nearestBaseAndDistance ()[0];
+		var deltaX = _xPos - (base.loc_x + 0.5);
+		var deltaY = _yPos - (base.loc_y + 0.5);
+		if (((deltaX * deltaX) + (deltaY * deltaY)) <= (kLandingRadius * kLandingRadius)) {
+			return base;
 		}
 		return null;
 	}
