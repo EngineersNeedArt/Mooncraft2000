@@ -84,8 +84,8 @@ var VoxelProvider = (function () {
 	var _packWord = new Uint32Array (_packBytes.buffer);
 
 	// Packed pixel colors for every possible gray byte of an "eW8" tile, with the dynamic (flashing) colors filled in.
-	// Rebuilt each frame by bogusUpdateDynamicColors (). palette1 is for full-resolution voxels, palette4 for the 4x4 mipmap
-	// (the two treat the reserved bytes 0xFD..0xFF slightly differently, mirroring voxelForPosition and voxel4By4ForPosition).
+	// Rebuilt each frame by bogusUpdateDynamicColors (). palette1 is for full-resolution voxels, palette4 for the mipmaps
+	// (currently the same: 0xFF is dynamic color 0, 0xFD and 0xFE dynamic color 1).
 	var _palette1 = new Uint32Array (256);
 	var _palette4 = new Uint32Array (256);
 
@@ -161,115 +161,68 @@ var VoxelProvider = (function () {
 		});
 	}
 	
-	function _mipmapVoxel4Data (tile) {
-		var mipmapDimension = _tileDimension >> 2;
-		var mipmapData = new Uint8Array (mipmapDimension * mipmapDimension * _bytesPerVoxel);
-		var x, y;
-		var index = 0;
-		
-		for (y = 0; y < mipmapDimension; y++) {
-			for (x = 0; x < mipmapDimension; x++) {
-				var elevation = 0;
-				var color0 = 0;
-				var color1 = 0;
-				var color2 = 0;
-				
-				var i, j;
-				for (j = 0; j < 4; j++) {
-					for (i = 0; i < 4; i++) {
-						var tileX = (x * 4) + i;
-						var tileY = (y * 4) + j;
-						var offset = ((tileY * _tileDimension) + tileX) * _bytesPerVoxel;
-						elevation += tile.voxel1Data[offset];
-						color0 += tile.voxel1Data[offset + _color0Offset];
-						color1 += tile.voxel1Data[offset + _color1Offset];
-						color2 += tile.voxel1Data[offset + _color2Offset];
-					}
-				}
-				
-				mipmapData[index] = Math.floor (elevation / 16);
-				index += 1;
-				mipmapData[index] = Math.floor (color0 / 16);
-				index += 1;
-				if (_bytesPerVoxel == 4) {
-					mipmapData[index] = Math.floor (color1 / 16);
-					index += 1;
-					mipmapData[index] = Math.floor (color2 / 16);
-					index += 1;
-				}
-			}
+	/// True if the voxel at 'offset' holds a dynamic (flashing) color: base lights.
+	function _isDynamicVoxel (data, offset) {
+		if (_bytesPerVoxel == 2) {
+			return data[offset + _color0Offset] >= 0xFD;
 		}
-		
-		return mipmapData;
-	}
-	
-	function _mipmapVoxel16Data (tile) {
-		var sourceDimension = _tileDimension >> 2;
-		var mipmapDimension = _tileDimension >> 4;
-		var mipmapData = new Uint8Array (mipmapDimension * mipmapDimension * _bytesPerVoxel);
-		var x, y;
-		var index = 0;
-		
-		for (y = 0; y < mipmapDimension; y++) {
-			for (x = 0; x < mipmapDimension; x++) {
-				var elevation = 0;
-				var color0 = 0;
-				var color1 = 0;
-				var color2 = 0;
-				
-				var i, j;
-				for (j = 0; j < 4; j++) {
-					for (i = 0; i < 4; i++) {
-						var tileX = (x * 4) + i;
-						var tileY = (y * 4) + j;
-						var offset = ((tileY * sourceDimension) + tileX) * _bytesPerVoxel;
-						elevation += tile.voxel4Data[offset];
-						color0 += tile.voxel4Data[offset + _color0Offset];
-						color1 += tile.voxel4Data[offset + _color1Offset];
-						color2 += tile.voxel4Data[offset + _color2Offset];
-					}
-				}
-				
-				mipmapData[index] = Math.floor (elevation / 16);
-				index += 1;
-				mipmapData[index] = Math.floor (color0 / 16);
-				index += 1;
-				if (_bytesPerVoxel == 4) {
-					mipmapData[index] = Math.floor (color1 / 16);
-					index += 1;
-					mipmapData[index] = Math.floor (color2 / 16);
-					index += 1;
-				}
-			}
-		}
-		
-		return mipmapData;
+		return (data[offset + _color0Offset] == 0xFF) || (data[offset + _color1Offset] == 0xFF);
 	}
 	
 	/// Averages a 4 x 4 block of 'source' (dimension 'sourceDimension') into one cell of 'destination' (dimension
-	/// sourceDimension / 4), the same way _mipmapVoxel4Data and _mipmapVoxel16Data do for a whole tile.
+	/// sourceDimension / 4). Dynamic (light) voxels are left out of the color average, so a base's lights don't tint
+	/// its cell; the renderer draws lights at their true size by looking up the full-resolution voxel instead.
 	function _mipmapCell (source, sourceDimension, destination, cellX, cellY) {
 		var elevation = 0;
 		var color0 = 0;
 		var color1 = 0;
 		var color2 = 0;
+		var colorCount = 0;
+		var lightOffset = -1;
 		var i, j;
 		for (j = 0; j < 4; j++) {
 			for (i = 0; i < 4; i++) {
 				var offset = ((((cellY * 4) + j) * sourceDimension) + (cellX * 4) + i) * _bytesPerVoxel;
 				elevation += source[offset];
-				color0 += source[offset + _color0Offset];
-				color1 += source[offset + _color1Offset];
-				color2 += source[offset + _color2Offset];
+				if (_isDynamicVoxel (source, offset)) {
+					lightOffset = offset;
+				} else {
+					color0 += source[offset + _color0Offset];
+					color1 += source[offset + _color1Offset];
+					color2 += source[offset + _color2Offset];
+					colorCount++;
+				}
 			}
 		}
 		var index = ((cellY * (sourceDimension >> 2)) + cellX) * _bytesPerVoxel;
 		destination[index] = Math.floor (elevation / 16);
-		destination[index + 1] = Math.floor (color0 / 16);
-		if (_bytesPerVoxel == 4) {
-			destination[index + 2] = Math.floor (color1 / 16);
-			destination[index + 3] = Math.floor (color2 / 16);
+		if (colorCount === 0) {
+			// Every voxel is a light: keep the light.
+			destination[index + 1] = source[lightOffset + 1];
+			if (_bytesPerVoxel == 4) {
+				destination[index + 2] = source[lightOffset + 2];
+				destination[index + 3] = source[lightOffset + 3];
+			}
+		} else {
+			destination[index + 1] = Math.floor (color0 / colorCount);
+			if (_bytesPerVoxel == 4) {
+				destination[index + 2] = Math.floor (color1 / colorCount);
+				destination[index + 3] = Math.floor (color2 / colorCount);
+			}
 		}
+	}
+	
+	/// Builds a whole mipmap from 'source': each cell averages a 4 x 4 block (see _mipmapCell).
+	function _mipmapData (source, sourceDimension) {
+		var mipmapDimension = sourceDimension >> 2;
+		var mipmapData = new Uint8Array (mipmapDimension * mipmapDimension * _bytesPerVoxel);
+		var x, y;
+		for (y = 0; y < mipmapDimension; y++) {
+			for (x = 0; x < mipmapDimension; x++) {
+				_mipmapCell (source, sourceDimension, mipmapData, x, y);
+			}
+		}
+		return mipmapData;
 	}
 	
 	/// After a voxel changes (a base being painted), bring the 4 x 4 and 16 x 16 mipmap cells above it up to date,
@@ -290,8 +243,8 @@ var VoxelProvider = (function () {
 		request.responseType = 'arraybuffer';
 		request.onload = function (e) {
 			_tiles[index].voxel1Data = new Uint8Array (this.response);
-			_tiles[index].voxel4Data = _mipmapVoxel4Data (_tiles[index]);
-			_tiles[index].voxel16Data = _mipmapVoxel16Data (_tiles[index]);
+			_tiles[index].voxel4Data = _mipmapData (_tiles[index].voxel1Data, _tileDimension);
+			_tiles[index].voxel16Data = _mipmapData (_tiles[index].voxel4Data, _tileDimension >> 2);
 			_tiles[index].state = tile_state.loaded_tile;
 			_loadedTileCount = _loadedTileCount + 1;
 			console.log ("Loaded tile for (" + row + "," + column + ").");
@@ -347,6 +300,8 @@ var VoxelProvider = (function () {
 		_palette1[0xFD] = dynamic1;
 		_palette1[0xFE] = dynamic1;
 		_palette1[0xFF] = dynamic0;
+		_palette4[0xFD] = dynamic1;		// A mipmap cell made only of lights keeps the light (see _mipmapCell).
+		_palette4[0xFE] = dynamic1;
 		_palette4[0xFF] = dynamic0;
 	}
 

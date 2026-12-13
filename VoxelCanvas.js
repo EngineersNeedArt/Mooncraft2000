@@ -66,8 +66,9 @@ var VoxelCanvas = (function () {
 	var _edgeFoundFlags = null;		// Set by _edgeTileData.
 	var _unpackWord = new Uint32Array (1);
 	var _unpackBytes = new Uint8Array (_unpackWord.buffer);
-	var _cellElevation = 0, _cellRed = 0, _cellGreen = 0, _cellBlue = 0, _cellFlagged = false;	// Set by _fetchCell.
+	var _cellElevation = 0, _cellRed = 0, _cellGreen = 0, _cellBlue = 0, _cellFlagged = false, _cellDynamic = false;	// Set by _fetchCell.
 	var _levelElevation = 0, _levelRed = 0, _levelGreen = 0, _levelBlue = 0;					// Set by _sampleLevel.
+	var _rayStepX = 0, _rayStepY = 0, _rayStep = 0;		// The ray's direction and current step, for _sampleLevel's light check.
 	
 	// ---------------------------------------------------------------------------------------- Private Functions
 	
@@ -376,6 +377,7 @@ var VoxelCanvas = (function () {
 			_cellGreen = 0;
 			_cellBlue = 0;
 			_cellFlagged = false;
+			_cellDynamic = false;
 			return;
 		}
 		var localX = cellX & (dimension - 1);
@@ -386,8 +388,10 @@ var VoxelCanvas = (function () {
 		_cellElevation = data[offset] * world.verticalScalar;
 		_cellFlagged = (flags !== null) && (flags[index] !== 0);
 		if (world.bytesPerVoxel === 2) {
+			_cellDynamic = data[offset + 1] >= 0xFD;
 			_unpackWord[0] = (level === 0) ? world.palette1[data[offset + 1]] : world.palette4[data[offset + 1]];
 		} else {
+			_cellDynamic = (data[offset + 1] === 0xFF) || (data[offset + 2] === 0xFF);
 			_unpackWord[0] = VoxelProvider.packedColorForVoxelData (data, offset, level === 0);
 		}
 		_cellRed = _unpackBytes[0];
@@ -474,6 +478,22 @@ var VoxelCanvas = (function () {
 		_levelRed = _cellRed;
 		_levelGreen = _cellGreen;
 		_levelBlue = _cellBlue;
+		
+		// A base cell in a mipmap: if the ray passed over one of the base's lights since the last sample (checked a voxel
+		// at a time, as if the ray stepped one voxel), show the light, at its true size. Far away, rays hit a light only
+		// now and then, so distant lights sparkle.
+		if ((level > 0) && (_cellFlagged)) {
+			var back;
+			for (back = 0; back <= _rayStep; back += 1) {
+				_fetchCell (world, 0, (x - (_rayStepX * back)) | 0, (y - (_rayStepY * back)) | 0);
+				if (_cellDynamic) {
+					_levelRed = _cellRed;
+					_levelGreen = _cellGreen;
+					_levelBlue = _cellBlue;
+					break;
+				}
+			}
+		}
 	}
 	
 	/// The "A" renderer: casts one ray with a step that grows continuously with distance, reading full voxels up close,
@@ -585,7 +605,8 @@ var VoxelCanvas = (function () {
 					localY = cellY & (dimension - 1);
 					index = (localY * dimension) + localX;
 					offset = index * 2;
-					if (!interpolate) {
+					flags = cacheFlags[sampleLevel];
+					if ((!interpolate) && ((sampleLevel === 0) || (flags === null) || (flags[index] === 0))) {
 						sampleElevation = data[offset] * verticalScalar;
 						gray00 = data[offset + 1];
 						if (gray00 < 0xFD) {
@@ -599,8 +620,7 @@ var VoxelCanvas = (function () {
 							sampleBlue = _unpackBytes[2];
 						}
 						sampled = true;
-					} else if ((localX < dimension - 1) && (localY < dimension - 1)) {
-						flags = cacheFlags[sampleLevel];
+					} else if ((interpolate) && (localX < dimension - 1) && (localY < dimension - 1)) {
 						if ((flags === null) || ((flags[index] | flags[index + 1] | flags[index + dimension] | flags[index + dimension + 1]) === 0)) {
 							rowBytes = dimension * 2;
 							gray00 = data[offset + 1];
@@ -622,6 +642,9 @@ var VoxelCanvas = (function () {
 				}
 				
 				if (!sampled) {
+					_rayStepX = stepX;
+					_rayStepY = stepY;
+					_rayStep = step;
 					_sampleLevel (world, sampleLevel, posX, posY, interpolate);
 					sampleElevation = _levelElevation;
 					sampleRed = _levelRed;
